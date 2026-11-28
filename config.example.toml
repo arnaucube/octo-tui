@@ -1,0 +1,9 @@
+# Copy to ~/.config/octo-tui/config.toml (or use --config PATH).
+server = "https://music.example.com"
+username = "your-name"
+# Supply OCTO_PASSWORD in the environment; passwords need not be stored here.
+# OCTO_API_KEY can be used instead on servers supporting API-key authentication.
+volume = 70
+
+# dark, monokai, spotifyish, nord, gruvbox, daylight, paper; press t to cycle while running.
+theme = "spotifyish"
