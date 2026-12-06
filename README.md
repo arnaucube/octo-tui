@@ -1,6 +1,6 @@
 # Octo TUI
 
-Octo TUI is a Rust terminal interface for playing music from an [Octo server](https://github.com/winters27/octo). It also supports **Navidrome and Subsonic** and is based on the features and protocol implementation in [Octo Player](https://github.com/winters27/octo-player). Browse with Vim keys, stream music, build a queue, and discover songs beyond your library when connected to Octo.
+Octo TUI (Terminal User Interface) is a Rust terminal interface for playing music from an [Octo server](https://github.com/winters27/octo). It also supports **Navidrome and Subsonic** and is based on the features and protocol implementation in [Octo Player](https://github.com/winters27/octo-player). Browse with Vim keys, stream music, build a queue, and discover songs beyond your library when connected to Octo.
 
 ## Screenshots
 
@@ -41,6 +41,7 @@ The config supports `server`, `username`, `password`, `api_key`, `volume` (0–1
 
 - Albums with newest, alphabetical, frequent, recent and random ordering; artists, songs, genres, and playlists. Press `i` on a song to open its artist’s tracks in one flattened list, with an Album column. Albums load concurrently, up to four at a time, while retaining the server’s album and track order. Songs without an artist ID use an exact-name lookup; ambiguous or missing matches show an error.
 - Press `a` on a song to choose an existing playlist with `j`/`k`, then Enter to append it. Select “Create new playlist” or press `n` to enter a name and create it with the selected song. Esc cancels or returns to the picker. All playlists are shown, matching panel `4`. Lists explicitly marked read-only by the server are labeled and cannot be modified; normal playlist updates remain subject to server permissions. Errors stay visible in the dialog.
+- Press `v` on a song, then move with `j`/`k` or the arrow keys to highlight a range. Press `d` to request downloads for the selected external songs, `a` to add the range to a playlist, `e` to append it to the queue, or `f` to toggle each song’s favorite status. In the queue, `x` removes the highlighted entries. An action ends selection. Press `Esc` or `v` to cancel it.
 - Song lists include a Year column when space permits, using the server’s release year (or album year when the track omits it); unknown years show “—”.
 - `/` finds the first matching title, artist, or album in the current view as you type, keeping every row visible. Enter keeps the cursor position; Esc restores the original position. It searches only loaded rows. `1 Search` opens server search across songs, albums and artists; Enter submits the query. `2 Artists` opens artists. Album and song pages contain 100 entries, with explicit paging.
 - Octo charts, station tracks and song radio. Standard Subsonic discovery uses random library songs and server-supported similar songs.

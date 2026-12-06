@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     downloads::Acquisition,
     model::{Item, Song, View, home_items},
-    playlists::{PlaylistChoice, PlaylistTarget, parse_playlist_choices},
+    playlists::{PlaylistChoice, PlaylistTarget, PlaylistWriteIncomplete, parse_playlist_choices},
 };
 use anyhow::{Context, Result, bail};
 use rand::RngCore;
@@ -218,29 +218,29 @@ impl Api {
         Ok(tracks)
     }
 
-    /// Append without replacing existing entries, or create a playlist with its first song atomically.
-    pub fn add_to_playlist(&self, target: &PlaylistTarget, song_id: &str) -> Result<()> {
-        let response = match target {
-            PlaylistTarget::Existing { id, .. } => self.call(
-                "updatePlaylist",
-                &[("playlistId", id.clone()), ("songIdToAdd", song_id.into())],
-            )?,
-            PlaylistTarget::New { name } => self.call(
-                "createPlaylist",
-                &[("name", name.clone()), ("songId", song_id.into())],
-            )?,
+    /// Send all selected tracks in one request, preserving their order and duplicate entries.
+    pub fn add_to_playlist(&self, target: &PlaylistTarget, song_ids: &[String]) -> Result<()> {
+        let (endpoint, target_param, song_param) = match target {
+            PlaylistTarget::Existing { id, .. } => {
+                ("updatePlaylist", ("playlistId", id.clone()), "songIdToAdd")
+            }
+            PlaylistTarget::New { name } => ("createPlaylist", ("name", name.clone()), "songId"),
         };
+        let mut params = vec![target_param];
+        params.extend(song_ids.iter().cloned().map(|id| (song_param, id)));
+        let response = self.call(endpoint, &params)?;
         if let Some(skipped) = response.get("octoSkipped").filter(|v| !v.is_null()) {
-            let skipped = skipped
-                .as_array()
-                .context("Invalid playlist skipped-song response")?;
+            let skipped = skipped.as_array().ok_or_else(|| {
+                PlaylistWriteIncomplete("Invalid skipped-song response. Check the playlist.".into())
+            })?;
             if !skipped.is_empty() {
-                if matches!(target, PlaylistTarget::New { .. }) {
-                    bail!(
-                        "Playlist created, but the server skipped the song. Check the playlist before retrying."
-                    );
-                }
-                bail!("The server skipped this song; it was not added to the playlist.");
+                let message = match (target, song_ids.len()) {
+                    (PlaylistTarget::New { .. }, 1) => "Playlist created, but the server skipped the song. Check the playlist before retrying.".into(),
+                    (_, 1) => "The server skipped this song. It was not added to the playlist.".into(),
+                    (PlaylistTarget::New { .. }, _) => format!("Playlist created. The server skipped {} of {} songs. Check the playlist before retrying.", skipped.len(), song_ids.len()),
+                    _ => format!("The server skipped {} of {} songs. Check the playlist before retrying.", skipped.len(), song_ids.len()),
+                };
+                return Err(PlaylistWriteIncomplete(message).into());
             }
         }
 
@@ -714,13 +714,16 @@ mod tests {
                     id: "list".into(),
                     name: "List".into(),
                 },
-                "song",
+                &["song".into()],
             )
             .unwrap_err()
             .to_string();
         assert!(existing.contains("not added"));
         let new = api
-            .add_to_playlist(&PlaylistTarget::New { name: "New".into() }, "song")
+            .add_to_playlist(
+                &PlaylistTarget::New { name: "New".into() },
+                &["song".into()],
+            )
             .unwrap_err()
             .to_string();
         assert!(new.contains("Playlist created"));
@@ -1227,7 +1230,7 @@ mod tests {
         assert!(!choices[0].readonly);
     }
     #[test]
-    fn playlist_picker_keeps_readonly_visible_and_writes_only_the_selected_song() {
+    fn playlist_picker_keeps_readonly_visible_and_sends_selected_song_ids_in_order() {
         use std::{
             io::{BufRead, BufReader, Write},
             net::TcpListener,
@@ -1246,16 +1249,23 @@ mod tests {
                 let target = first.split_whitespace().nth(1).unwrap();
                 let url = Url::parse(&format!("http://localhost{target}")).unwrap();
                 assert_eq!(url.path(), format!("/rest/{endpoint}"));
-                let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                let params: Vec<_> = url.query_pairs().collect();
+                let values = |key: &str| {
+                    params
+                        .iter()
+                        .filter(|(k, _)| k == key)
+                        .map(|(_, v)| v.as_ref())
+                        .collect::<Vec<_>>()
+                };
                 if endpoint == "updatePlaylist" {
-                    assert_eq!(params["playlistId"], "editable");
-                    assert_eq!(params["songIdToAdd"], "song & 1");
-                    assert!(!params.contains_key("songId"));
+                    assert_eq!(values("playlistId"), ["editable"]);
+                    assert_eq!(values("songIdToAdd"), ["song & 1", "song + 2"]);
+                    assert!(values("songId").is_empty());
                 }
                 if endpoint == "createPlaylist" {
-                    assert_eq!(params["name"], "Café & music");
-                    assert_eq!(params["songId"], "song & 1");
-                    assert!(!params.contains_key("playlistId"));
+                    assert_eq!(values("name"), ["Café & music"]);
+                    assert_eq!(values("songId"), ["song & 1", "song + 2"]);
+                    assert!(values("playlistId").is_empty());
                 }
                 loop {
                     let mut line = String::new();
@@ -1287,14 +1297,14 @@ mod tests {
                 id: "editable".into(),
                 name: "Evening".into(),
             },
-            "song & 1",
+            &["song & 1".into(), "song + 2".into()],
         )
         .unwrap();
         api.add_to_playlist(
             &PlaylistTarget::New {
                 name: "Café & music".into(),
             },
-            "song & 1",
+            &["song & 1".into(), "song + 2".into()],
         )
         .unwrap();
         server.join().unwrap();

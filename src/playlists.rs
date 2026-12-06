@@ -98,7 +98,7 @@ impl PlaylistTarget {
 
 pub struct PlaylistDialog {
     pub id: u64,
-    pub song: Song,
+    pub songs: Vec<Song>,
     pub choices: Vec<PlaylistChoice>,
     pub selected: usize,
     pub loading: bool,
@@ -106,12 +106,13 @@ pub struct PlaylistDialog {
     pub new_name: Option<String>,
     pub error: Option<String>,
     pub pending_target: Option<PlaylistTarget>,
+    pub write_incomplete: bool,
 }
 impl PlaylistDialog {
-    pub fn new(id: u64, song: Song) -> Self {
+    pub fn new(id: u64, songs: Vec<Song>) -> Self {
         Self {
             id,
-            song,
+            songs,
             choices: vec![],
             selected: 0,
             loading: true,
@@ -119,9 +120,22 @@ impl PlaylistDialog {
             new_name: None,
             error: None,
             pending_target: None,
+            write_incomplete: false,
         }
     }
 }
+
+/// A successful write response can report skipped songs after other changes took effect.
+#[derive(Debug)]
+pub struct PlaylistWriteIncomplete(pub String);
+
+impl std::fmt::Display for PlaylistWriteIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PlaylistWriteIncomplete {}
 
 #[cfg(test)]
 mod tests {

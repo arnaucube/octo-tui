@@ -193,6 +193,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             &mut app.table,
         );
     } else {
+        let visual_range = app.visual_range();
+        let selection_style = Style::default().bg(colors.selection);
+        let cursor_style = if visual_range.is_some() {
+            Style::default()
+        } else {
+            selection_style
+        }
+        .add_modifier(Modifier::BOLD);
         let artist_view = matches!(
             app.view,
             crate::model::View::Artist(_) | crate::model::View::ArtistByName(_)
@@ -211,6 +219,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     Item::Song(song) => app.downloads.get(&song.id),
                     _ => None,
                 };
+                let marked = matches!(item, Item::Song(_))
+                    && visual_range.as_ref().is_some_and(|range| range.contains(&i));
+                let style = if marked { selection_style } else { Style::default() }
+                    .fg(if matches!(item, Item::Song(song) if song.is_external) {
+                        colors.accent
+                    } else {
+                        colors.text
+                    })
+                    .add_modifier(if playing { Modifier::BOLD } else { Modifier::empty() });
                 let title = if playing {
                     let progress = download
                         .map(|d| format!("[{}] ", d.label()))
@@ -255,19 +272,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     },
                     duration,
                 ])
-                .style(
-                    Style::default()
-                        .fg(if matches!(item,Item::Song(s) if s.is_external) {
-                            colors.accent
-                        } else {
-                            colors.text
-                        })
-                        .add_modifier(if playing {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                )
+                .style(style)
             })
             .collect();
         let table_width = cols[1].width;
@@ -313,11 +318,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     .bottom_margin(1),
                 )
                 .block(block)
-                .row_highlight_style(
-                    Style::default()
-                        .bg(colors.selection)
-                        .add_modifier(Modifier::BOLD),
-                )
+                .row_highlight_style(cursor_style)
                 .highlight_symbol("› "),
             cols[1],
             &mut app.table,
@@ -469,9 +470,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         } else {
             format!("/ {input}▏  Find in view · Enter keep position · Esc cancel")
         }
+    } else if let Some(range) = app.visual_range() {
+        let count = app.items[range]
+            .iter()
+            .filter(|item| matches!(item, Item::Song(_)))
+            .count();
+        let remove = if matches!(app.view, crate::model::View::Queue) {
+            " · x remove"
+        } else {
+            ""
+        };
+        format!(
+            "{count} selected · j/k extend · Esc cancel\n{source_line}\nd download · a playlist · e queue · f favorite{remove}"
+        )
     } else {
         format!(
-            "{}\n{}\nj/k move · Enter play/open · / find · 1 server search · a playlist · e queue · r radio · d library · ? help",
+            "{}\n{}\nj/k move · v select · Enter play/open · / find · a playlist · e queue · d library · ? help",
             app.status, source_line
         )
     };
@@ -491,7 +505,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// Keep playlist selection and naming in one modal without changing the browser's song.
+/// Keep playlist selection and naming in one modal for the captured songs.
 fn draw_playlist_dialog(frame: &mut Frame, app: &App) {
     let dialog = app.playlist_dialog.as_ref().unwrap();
     let colors = app.theme.palette();
@@ -505,7 +519,11 @@ fn draw_playlist_dialog(frame: &mut Frame, app: &App) {
         height,
     );
     let block = Block::default()
-        .title(" Add song to playlist ")
+        .title(if dialog.songs.len() == 1 {
+            " Add song to playlist "
+        } else {
+            " Add songs to playlist "
+        })
         .borders(Borders::ALL)
         .border_style(Style::default().fg(colors.accent))
         .style(Style::default().fg(colors.text).bg(colors.panel));
@@ -518,16 +536,18 @@ fn draw_playlist_dialog(frame: &mut Frame, app: &App) {
         Constraint::Length(3),
     ])
     .split(inner);
-    frame.render_widget(
-        Paragraph::new(vec![
+    let summary = if let [song] = dialog.songs.as_slice() {
+        vec![
             Line::from(Span::styled(
-                dialog.song.title.as_str(),
+                song.title.as_str(),
                 Style::default().add_modifier(Modifier::BOLD),
             )),
-            Line::from(dialog.song.artist.as_str()),
-        ]),
-        rows[0],
-    );
+            Line::from(song.artist.as_str()),
+        ]
+    } else {
+        vec![Line::from(format!("{} selected songs", dialog.songs.len()))]
+    };
+    frame.render_widget(Paragraph::new(summary), rows[0]);
     if let Some(name) = &dialog.new_name {
         frame.render_widget(
             Paragraph::new(format!("New playlist name:\n{name}▏"))
@@ -561,7 +581,9 @@ fn draw_playlist_dialog(frame: &mut Frame, app: &App) {
     let instructions = if dialog.pending_target.is_some() {
         "Waiting for library indexing… Esc cancels"
     } else if dialog.saving {
-        "Adding song…"
+        "Adding to playlist…"
+    } else if dialog.write_incomplete {
+        "Esc closes"
     } else if dialog.new_name.is_some() {
         "Enter creates and adds · Esc returns"
     } else {
@@ -590,13 +612,14 @@ fn draw_help(frame: &mut Frame, app: &mut App) {
     let entries = [
         ("", "BROWSE"),
         ("j / k · arrows", "Move selection"),
+        ("v", "Select songs in a range · move to extend"),
         ("gg / G", "First / last entry"),
         ("Ctrl-d / Ctrl-u", "Move ten rows"),
         ("h / Tab", "Focus sidebar / toggle focus"),
         ("l / Enter", "Open selection or play"),
         ("i", "Open selected song’s artist"),
         ("m", "Toggle library-only mode"),
-        ("Esc / Backspace", "Go back"),
+        ("Esc / Backspace", "Cancel song selection or go back"),
         ("0", "Home"),
         ("2–9", "Artists through History"),
         ("/", "Find in current view as you type"),
@@ -611,20 +634,21 @@ fn draw_help(frame: &mut Frame, app: &mut App) {
         ("[ / ]", "Seek backward / forward 10 seconds"),
         ("- / =", "Volume down / up 5%"),
         ("", "PLAYLISTS"),
-        ("a", "Add selected song to a playlist"),
+        ("a", "Add selected songs to a playlist"),
         ("9", "Recently played songs (History)"),
         ("", "QUEUE"),
         ("e / A", "Append selected / all visible songs"),
         ("s", "Shuffle upcoming songs"),
         ("z", "Toggle queue repeat"),
         ("8", "Open full queue"),
-        ("x", "Remove selected queue song"),
+        ("x", "Remove selected queue songs"),
         ("J / K", "Move queue song down / up"),
         ("", "DISCOVER"),
         ("6 / 7", "Discover / Stations"),
         ("r", "Radio from selected song"),
         ("f", "Toggle favorite"),
-        ("d / +", "Download external song to library"),
+        ("d", "Download external songs to library"),
+        ("+", "Star selected songs and request external downloads"),
         ("", "DISCOVER labels songs not owned"),
         ("? / Esc", "Close help"),
         ("q / Ctrl-c", "Quit player (outside help)"),
@@ -746,6 +770,45 @@ fn draw_queue(frame: &mut Frame, app: &App, area: Rect) {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn visual_range_highlights_full_song_rows_and_shows_action_keys() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::for_tests();
+        app.view = crate::model::View::Discover;
+        app.items = crate::test_support::songs()
+            .into_iter()
+            .map(Item::Song)
+            .collect();
+        app.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let line = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        let song_row = |song: &str| (0..24).find(|&y| line(y).contains(song)).unwrap();
+        let first = song_row("Track 0");
+        let cursor = song_row("Track 1");
+        let outside = song_row("Track 2");
+        let selection = app.theme.palette().selection;
+        for y in [first, cursor] {
+            // Include the cursor gutter, the gaps between columns and the trailing padding.
+            assert!((24..79).all(|x| buffer[(x, y)].bg == selection));
+        }
+        assert!((24..79).all(|x| buffer[(x, outside)].bg != selection));
+        assert_eq!(buffer[(24, cursor)].symbol(), "›");
+        let text = (0..24).map(line).collect::<String>();
+        assert!(text.contains("2 selected"));
+        assert!(text.contains("d download · a playlist"));
+
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!((24..79).all(|x| buffer[(x, first)].bg != selection));
+        assert!((24..79).all(|x| buffer[(x, cursor)].bg == selection));
+    }
+
     #[test]
     fn suggestion_service_remains_visible_on_narrow_terminals() {
         let mut app = App::for_tests();
@@ -1084,7 +1147,7 @@ mod tests {
     fn playlist_modal_renders_choices_and_name_field_on_small_terminals() {
         let mut app = App::for_tests();
         let mut dialog =
-            crate::playlists::PlaylistDialog::new(1, crate::test_support::songs().remove(0));
+            crate::playlists::PlaylistDialog::new(1, vec![crate::test_support::songs().remove(0)]);
         dialog.loading = false;
         dialog.choices = vec![crate::playlists::PlaylistChoice {
             name: "Evening playlist".into(),

@@ -5,16 +5,17 @@ use crate::{
     downloads::{Acquisition, Download, Phase},
     model::{Item, Song, View, home_items},
     player::{Playback, Player, PlayerEvent},
-    playlists::{PlaylistChoice, PlaylistDialog, PlaylistTarget},
+    playlists::{PlaylistChoice, PlaylistDialog, PlaylistTarget, PlaylistWriteIncomplete},
     theme::Theme,
 };
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
     path::PathBuf,
     sync::{
         Arc,
@@ -41,7 +42,7 @@ enum Job {
     Star(Song, bool),
     Acquisitions,
     PlaylistChoices(u64),
-    PlaylistAdd(u64, PlaylistTarget, String),
+    PlaylistAdd(u64, PlaylistTarget, Vec<String>),
     ResolveLibrary(String, String),
 }
 enum Reply {
@@ -52,6 +53,11 @@ enum Reply {
     PlaylistAdded(u64, PlaylistTarget, Result<()>),
     LibraryResolved(String, Result<Option<Box<Song>>>),
     NowPlayingFailed(String, anyhow::Error),
+}
+enum StarRequest {
+    Sent(&'static str),
+    Skipped(String),
+    WorkerUnavailable,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Session {
@@ -72,6 +78,7 @@ pub struct App {
     pub view: View,
     pub items: Vec<Item>,
     pub table: TableState,
+    visual_anchor: Option<usize>,
     pub nav: usize,
     pub sidebar: bool,
     pub queue: Vec<Song>,
@@ -139,8 +146,8 @@ impl App {
                         Job::PlaylistChoices(id) => {
                             Reply::PlaylistChoices(id, api.playlist_choices())
                         }
-                        Job::PlaylistAdd(id, target, song) => {
-                            let result = api.add_to_playlist(&target, &song);
+                        Job::PlaylistAdd(id, target, songs) => {
+                            let result = api.add_to_playlist(&target, &songs);
                             Reply::PlaylistAdded(id, target, result)
                         }
                         Job::Star(song, add) => {
@@ -213,6 +220,7 @@ impl App {
             view: View::Home,
             items: vec![],
             table: TableState::default().with_selected(0),
+            visual_anchor: None,
             nav: 0,
             sidebar: false,
             queue: session.map(|s| s.queue).unwrap_or_default(),
@@ -274,6 +282,7 @@ impl App {
         app
     }
     fn load(&mut self) {
+        self.visual_anchor = None;
         self.load_error = None;
         self.generation += 1;
         self.table.select(Some(0));
@@ -323,6 +332,7 @@ impl App {
         self.load();
     }
     fn back(&mut self) {
+        self.visual_anchor = None;
         if let Some((view, items, selection, library_only)) = self.back_stack.pop() {
             if library_only && !self.library_only {
                 self.view = view;
@@ -347,6 +357,7 @@ impl App {
     fn refresh_queue(&mut self) {
         self.sync_play_tokens();
         if matches!(self.view, View::Queue) {
+            self.visual_anchor = None;
             self.items = self.queue.iter().cloned().map(Item::Song).collect();
         }
         self.clamp_selection();
@@ -421,6 +432,7 @@ impl App {
         }
     }
     fn select_nav(&mut self) {
+        self.visual_anchor = None;
         let view = match self.nav {
             0 => View::Home,
             2 => View::Artists,
@@ -441,6 +453,7 @@ impl App {
         self.navigate(view);
     }
     fn open(&mut self) {
+        self.visual_anchor = None;
         if self.sidebar {
             self.select_nav();
             return;
@@ -487,6 +500,28 @@ impl App {
             _ => None,
         }
     }
+    /// Bound the song selection by its starting row and the current cursor.
+    pub fn visual_range(&self) -> Option<RangeInclusive<usize>> {
+        let anchor = self.visual_anchor?;
+        let cursor = self.table.selected()?;
+        let last = anchor.max(cursor);
+        (last < self.items.len()).then_some(anchor.min(cursor)..=last)
+    }
+
+    /// Apply a song action to the highlighted range, or to the cursor in normal mode.
+    fn take_action_songs(&mut self) -> Vec<Song> {
+        let Some(range) = self.visual_range() else {
+            return self.selected_song().into_iter().collect();
+        };
+        self.visual_anchor = None;
+        self.items[range]
+            .iter()
+            .filter_map(|item| match item {
+                Item::Song(song) if !self.library_only || !song.is_external => Some(song.clone()),
+                _ => None,
+            })
+            .collect()
+    }
     /// Every queue occurrence owns a stable play identity, even when duplicate songs are reordered.
     fn sync_play_tokens(&mut self) {
         self.queue_play_tokens.truncate(self.queue.len());
@@ -513,7 +548,10 @@ impl App {
                 }
             }
         }
-        if matches!(self.view, View::Queue) && self.table.selected() == self.current {
+        if matches!(self.view, View::Queue)
+            && self.visual_anchor.is_none()
+            && self.table.selected() == self.current
+        {
             self.table.select(Some(index));
         }
         self.sync_play_tokens();
@@ -629,19 +667,28 @@ impl App {
                         .as_ref()
                         .is_some_and(|dialog| dialog.id == id)
                     {
+                        let incomplete = result
+                            .as_ref()
+                            .is_err_and(|error| error.is::<PlaylistWriteIncomplete>());
+                        let showing_target = matches!(self.view, View::Playlists)
+                            || matches!((&self.view, &target), (View::Playlist(view_id), PlaylistTarget::Existing { id, .. }) if view_id == id);
+                        if showing_target && (result.is_ok() || incomplete) {
+                            self.load();
+                        }
                         match result {
                             Ok(()) => {
+                                let count = self.playlist_dialog.as_ref().unwrap().songs.len();
                                 self.playlist_dialog = None;
-                                self.status = format!("Song added to playlist: {}", target.name());
-                                if matches!(self.view, View::Playlists)
-                                    || matches!((&self.view,&target),(View::Playlist(view_id),PlaylistTarget::Existing {id,..}) if view_id==id)
-                                {
-                                    self.load();
-                                }
+                                self.status = if count == 1 {
+                                    format!("Song added to playlist: {}", target.name())
+                                } else {
+                                    format!("{count} songs added to playlist: {}", target.name())
+                                };
                             }
                             Err(e) => {
                                 let dialog = self.playlist_dialog.as_mut().unwrap();
                                 dialog.saving = false;
+                                dialog.write_incomplete = incomplete;
                                 dialog.error = Some(e.to_string());
                             }
                         }
@@ -817,6 +864,7 @@ impl App {
         self.save();
     }
     fn refresh_listening_history(&mut self) {
+        self.visual_anchor = None;
         let selected = self.selected_song().map(|s| s.id);
         self.items = self
             .listening_history
@@ -878,7 +926,7 @@ impl App {
                 *played = library.clone();
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         self.listening_history
             .retain(|song| seen.insert(song.id.clone()));
         if let Some(pending) = &mut self.pending_history
@@ -891,18 +939,12 @@ impl App {
                 Self::apply_library_item(item, &self.library_copies);
             }
         }
-        if let Some(dialog) = &mut self.playlist_dialog
-            && dialog.song.id == source
-        {
-            dialog.song = song;
-            if let Some(target) = dialog.pending_target.take()
-                && self
-                    .tx
-                    .send(Job::PlaylistAdd(dialog.id, target, dialog.song.id.clone()))
-                    .is_err()
-            {
-                dialog.saving = false;
-                dialog.error = Some("Cannot add song: server worker unavailable".into());
+        if let Some(dialog) = &mut self.playlist_dialog {
+            for pending in dialog.songs.iter_mut().filter(|s| s.id == source) {
+                *pending = song.clone();
+            }
+            if let Some(target) = dialog.pending_target.take() {
+                self.submit_playlist(target);
             }
         }
         self.save();
@@ -932,14 +974,15 @@ impl App {
             self.status = "Could not save queue to configuration directory".into();
         }
     }
-    /// Capture the song when opening the modal so playback and browsing cannot change its target.
+    /// Capture the songs before opening the modal so playback cannot change the selection.
     fn open_playlist_dialog(&mut self) {
-        let Some(song) = self.selected_song() else {
+        let songs = self.take_action_songs();
+        if songs.is_empty() {
             self.status = "Select a song to add to a playlist".into();
             return;
-        };
+        }
         self.playlist_generation += 1;
-        let mut dialog = PlaylistDialog::new(self.playlist_generation, song);
+        let mut dialog = PlaylistDialog::new(self.playlist_generation, songs);
         if self.tx.send(Job::PlaylistChoices(dialog.id)).is_err() {
             dialog.loading = false;
             dialog.error = Some("Cannot load playlists: server worker unavailable".into());
@@ -951,6 +994,12 @@ impl App {
         let dialog = self.playlist_dialog.as_mut().unwrap();
         if dialog.saving {
             if key.code == KeyCode::Esc && dialog.pending_target.is_some() {
+                self.playlist_dialog = None;
+            }
+            return;
+        }
+        if dialog.write_incomplete {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 self.playlist_dialog = None;
             }
             return;
@@ -1032,26 +1081,30 @@ impl App {
                 name: choice.name.clone(),
             }
         };
-        if self
-            .downloads
-            .get(&dialog.song.id)
-            .is_some_and(|d| d.phase == Phase::Done && !d.library_resolved)
-        {
+        self.submit_playlist(target);
+    }
+
+    /// Wait for any completed acquisitions to resolve before sending the entire batch.
+    fn submit_playlist(&mut self, target: PlaylistTarget) {
+        let dialog = self.playlist_dialog.as_mut().unwrap();
+        dialog.error = None;
+        if dialog.songs.iter().any(|song| {
+            self.downloads
+                .get(&song.id)
+                .is_some_and(|d| d.phase == Phase::Done && !d.library_resolved)
+        }) {
             dialog.pending_target = Some(target);
             dialog.saving = true;
-            dialog.error = None;
             return;
         }
-        if self
+        let ids = dialog.songs.iter().map(|song| song.id.clone()).collect();
+        dialog.saving = self
             .tx
-            .send(Job::PlaylistAdd(dialog.id, target, dialog.song.id.clone()))
-            .is_err()
-        {
-            dialog.error = Some("Cannot add song: server worker unavailable".into());
-            return;
+            .send(Job::PlaylistAdd(dialog.id, target, ids))
+            .is_ok();
+        if !dialog.saving {
+            dialog.error = Some("Cannot add to playlist: server worker unavailable".into());
         }
-        dialog.saving = true;
-        dialog.error = None;
     }
     /// Find the first matching loaded row without changing the collection or calling the server.
     fn find_in_view(&mut self) {
@@ -1071,6 +1124,102 @@ impl App {
         }) {
             self.table.select(Some(index));
         }
+    }
+
+    /// Reuse one acquisition per server song ID even when the range contains duplicates.
+    fn update_stars(&mut self, action: char) {
+        let songs = self.take_action_songs();
+        let total = songs.len();
+        let mut seen = HashSet::new();
+        let mut sent = 0;
+        let mut failed = 0;
+        for song in songs {
+            if !seen.insert(song.id.clone()) {
+                continue;
+            }
+            match self.request_star(song, action) {
+                StarRequest::Sent(status) => {
+                    sent += 1;
+                    self.status = status.into();
+                }
+                StarRequest::Skipped(status) => self.status = status,
+                StarRequest::WorkerUnavailable => {
+                    failed += 1;
+                    self.status = "Could not send request to server worker".into();
+                }
+            }
+        }
+        if total > 1 {
+            let skipped = total - sent - failed;
+            let operation = if action == 'd' {
+                "Downloads"
+            } else {
+                "Updates"
+            };
+            self.status =
+                format!("{operation} requested: {sent} · skipped: {skipped} · failed: {failed}");
+        }
+    }
+
+    /// Track queued acquisitions immediately so repeated commands do not send them again.
+    fn request_star(&mut self, song: Song, action: char) -> StarRequest {
+        if action == 'd' && !song.is_external {
+            return StarRequest::Skipped("Already in library".into());
+        }
+        let download = song.is_external && matches!(action, 'd' | '+');
+        let add = matches!(action, '+' | 'd') || song.starred.is_none();
+        if song.is_external && add {
+            if let Some(existing) = self.downloads.get(&song.id) {
+                if existing.in_flight() && !existing.unavailable {
+                    return StarRequest::Skipped(format!("Download: {}", existing.detail()));
+                }
+                if existing.phase == Phase::Done {
+                    return StarRequest::Skipped(
+                        "Downloaded; waiting for the indexed library copy".into(),
+                    );
+                }
+            }
+            self.downloads
+                .insert(song.id.clone(), Download::requesting());
+        }
+        let id = song.id.clone();
+        if self.tx.send(Job::Star(song, add)).is_err() {
+            if let Some(download) = self.downloads.get_mut(&id) {
+                download.phase = Phase::Failed;
+            }
+            return StarRequest::WorkerUnavailable;
+        }
+        StarRequest::Sent(if download {
+            "Requesting download to server library…"
+        } else {
+            "Updating server…"
+        })
+    }
+
+    /// Remove queue entries and their playback tokens together, keeping the active entry aligned.
+    fn remove_queue_songs(&mut self) {
+        let cursor = self.table.selected().unwrap_or(0);
+        let range = self.visual_range().unwrap_or(cursor..=cursor);
+        self.visual_anchor = None;
+        let first = *range.start();
+        let last = *range.end();
+        if last >= self.queue.len() {
+            return;
+        }
+        self.sync_play_tokens();
+        self.queue_play_tokens.drain(range.clone());
+        self.queue.drain(range.clone());
+        if let Some(current) = self.current {
+            if range.contains(&current) {
+                self.current = None;
+                self.command(json!(["stop"]));
+            } else if current > last {
+                self.current = Some(current - (last - first + 1));
+            }
+        }
+        self.table.select(Some(first));
+        self.refresh_queue();
+        self.save();
     }
     /// Input mode consumes text before normal Vim-style command dispatch.
     pub fn key(&mut self, key: KeyEvent) {
@@ -1137,8 +1286,12 @@ impl App {
                 self.input = Some(String::new());
                 self.sidebar = false;
             }
-            KeyCode::Tab => self.sidebar = !self.sidebar,
+            KeyCode::Tab => {
+                self.visual_anchor = None;
+                self.sidebar = !self.sidebar;
+            }
             KeyCode::Char('h') | KeyCode::Left => {
+                self.visual_anchor = None;
                 if self.sidebar {
                     self.back();
                 } else {
@@ -1146,6 +1299,17 @@ impl App {
                 }
             }
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.open(),
+            KeyCode::Char('v') if key.modifiers.is_empty() && key.kind == KeyEventKind::Press => {
+                if self.visual_anchor.take().is_none()
+                    && !self.sidebar
+                    && self.selected_song().is_some()
+                {
+                    self.visual_anchor = self.table.selected();
+                }
+            }
+            KeyCode::Esc | KeyCode::Backspace if self.visual_anchor.is_some() => {
+                self.visual_anchor = None;
+            }
             KeyCode::Esc | KeyCode::Backspace => self.back(),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
@@ -1228,14 +1392,21 @@ impl App {
             }
             KeyCode::Char('a') => self.open_playlist_dialog(),
             KeyCode::Char('e') => {
-                if let Some(song) = self.selected_song() {
-                    self.queue.push(song);
+                let songs = self.take_action_songs();
+                let count = songs.len();
+                if count > 0 {
+                    self.queue.extend(songs);
                     self.refresh_queue();
                     self.save();
-                    self.status = "Added to queue".into();
+                    self.status = if count == 1 {
+                        "Added to queue".into()
+                    } else {
+                        format!("Added {count} songs to queue")
+                    };
                 }
             }
             KeyCode::Char('A') => {
+                self.visual_anchor = None;
                 self.queue.extend(self.items.iter().filter_map(|i| {
                     if let Item::Song(s) = i
                         && (!self.library_only || !s.is_external)
@@ -1249,24 +1420,7 @@ impl App {
                 self.save();
                 self.status = "Added visible tracks to queue".into();
             }
-            KeyCode::Char('x') if matches!(self.view, View::Queue) => {
-                let i = self.table.selected().unwrap_or(0);
-                if i < self.queue.len() {
-                    self.sync_play_tokens();
-                    self.queue_play_tokens.remove(i);
-                    self.queue.remove(i);
-                    if let Some(current) = self.current {
-                        if i == current {
-                            self.current = None;
-                            self.command(json!(["stop"]));
-                        } else if i < current {
-                            self.current = Some(current - 1);
-                        }
-                    }
-                    self.refresh_queue();
-                    self.save();
-                }
-            }
+            KeyCode::Char('x') if matches!(self.view, View::Queue) => self.remove_queue_songs(),
             KeyCode::Char('J') | KeyCode::Char('K') if matches!(self.view, View::Queue) => {
                 let i = self.table.selected().unwrap_or(0);
                 let j = i.saturating_add_signed(if key.code == KeyCode::Char('J') {
@@ -1288,46 +1442,7 @@ impl App {
                     self.save();
                 }
             }
-            KeyCode::Char('f') | KeyCode::Char('+') | KeyCode::Char('d') => {
-                if let Some(song) = self.selected_song() {
-                    if key.code == KeyCode::Char('d') && !song.is_external {
-                        self.status = "Already in library".into();
-                        return;
-                    }
-                    let download = song.is_external
-                        && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('+'));
-                    let add = matches!(key.code, KeyCode::Char('+') | KeyCode::Char('d'))
-                        || song.starred.is_none();
-                    if song.is_external && add {
-                        if let Some(existing) = self.downloads.get(&song.id) {
-                            if existing.in_flight() && !existing.unavailable {
-                                self.status = format!("Download: {}", existing.detail());
-                                return;
-                            }
-                            if existing.phase == Phase::Done {
-                                self.status =
-                                    "Downloaded; waiting for the indexed library copy".into();
-                                return;
-                            }
-                        }
-                        self.downloads
-                            .insert(song.id.clone(), Download::requesting());
-                    }
-                    if self.tx.send(Job::Star(song.clone(), add)).is_err() {
-                        if let Some(download) = self.downloads.get_mut(&song.id) {
-                            download.phase = Phase::Failed;
-                        }
-                        self.status = "Could not send request to server worker".into();
-                        return;
-                    }
-                    self.status = if download {
-                        "Requesting download to server library…"
-                    } else {
-                        "Updating server…"
-                    }
-                    .into();
-                }
-            }
+            KeyCode::Char(c @ ('f' | '+' | 'd')) => self.update_stars(c),
             KeyCode::Char('r') => {
                 if let Some(song) = self.selected_song() {
                     self.navigate(View::Radio(song.id));
@@ -1400,6 +1515,122 @@ mod tests {
     use super::*;
     fn key(app: &mut App, c: char) {
         app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn visual_download_skips_library_tracks_and_duplicate_requests() {
+        let mut app = App::for_tests();
+        let songs = crate::test_support::songs();
+        app.view = View::Discover;
+        app.items = [3, 4, 4, 5, 6, 7]
+            .map(|i| Item::Song(songs[i].clone()))
+            .into();
+        app.downloads
+            .insert(songs[6].id.clone(), Download::requesting());
+        let (tx, jobs) = mpsc::channel();
+        app.tx = tx;
+
+        for c in "vjjjjd".chars() {
+            key(&mut app, c);
+        }
+
+        let requested: Vec<_> = jobs
+            .try_iter()
+            .map(|job| match job {
+                Job::Star(song, true) => song.id,
+                _ => panic!("Expected a download request"),
+            })
+            .collect();
+        assert_eq!(requested, ["track-4", "track-5"]);
+        assert!(app.visual_range().is_none());
+    }
+
+    #[test]
+    fn visual_queue_actions_follow_row_order_and_keep_active_entry() {
+        let mut app = App::for_tests();
+        app.navigate(View::Discover);
+        app.items = crate::test_support::songs()
+            .into_iter()
+            .map(Item::Song)
+            .collect();
+        app.table.select(Some(5));
+        for c in "vkke8".chars() {
+            key(&mut app, c);
+        }
+        let ids = |app: &App| {
+            app.queue
+                .iter()
+                .map(|song| song.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&app), ["track-3", "track-4", "track-5"]);
+
+        app.play(0);
+        key(&mut app, 'v');
+        app.play(2);
+        assert_eq!(app.table.selected(), Some(0));
+        key(&mut app, 'j');
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Queue));
+        assert!(app.visual_range().is_none());
+        let active_token = app.queue_play_tokens[2].clone();
+        for c in "vkx".chars() {
+            key(&mut app, c);
+        }
+        assert_eq!(ids(&app), ["track-5"]);
+        assert_eq!(app.current, Some(0));
+        assert_eq!(app.queue_play_tokens, [active_token]);
+    }
+
+    #[test]
+    fn visual_playlist_waits_for_all_indexed_tracks_and_submits_once_in_order() {
+        let mut app = App::for_tests();
+        let songs = crate::test_support::songs();
+        app.view = View::Discover;
+        app.items = songs[3..6].iter().cloned().map(Item::Song).collect();
+        for song in &songs[4..6] {
+            let mut download = Download::requesting();
+            download.phase = Phase::Done;
+            download.resolve_pending = true;
+            app.downloads.insert(song.id.clone(), download);
+        }
+        app.next_acquisition_poll = Instant::now() + Duration::from_secs(60);
+        let (tx, jobs) = mpsc::channel();
+        app.tx = tx;
+        let (replies, rx) = mpsc::channel();
+        app.rx = rx;
+        for c in "vjjanEvening".chars() {
+            key(&mut app, c);
+        }
+        assert!(matches!(jobs.try_recv(), Ok(Job::PlaylistChoices(_))));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.key(enter);
+        let indexed = |id: &str| Song {
+            id: id.into(),
+            ..Default::default()
+        };
+        app.install_library_copy("track-5".into(), indexed("local-5"));
+        assert!(jobs.try_recv().is_err());
+        app.install_library_copy("track-4".into(), indexed("local-4"));
+        let Ok(Job::PlaylistAdd(id, target, ids)) = jobs.try_recv() else {
+            panic!("Expected one playlist write");
+        };
+        assert_eq!(target.name(), "Evening");
+        assert_eq!(ids, ["track-3", "local-4", "local-5"]);
+        replies
+            .send(Reply::PlaylistAdded(
+                id,
+                target,
+                Err(PlaylistWriteIncomplete("Server skipped one song".into()).into()),
+            ))
+            .unwrap();
+        app.tick();
+        app.key(enter);
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(
+            app.playlist_dialog.as_ref().unwrap().error.as_deref(),
+            Some("Server skipped one song")
+        );
     }
     #[test]
     fn play_tokens_follow_queue_entries_and_survive_replay_and_reorder() {
@@ -2147,7 +2378,7 @@ mod tests {
             .unwrap();
         app.tick();
         assert!(
-            matches!(job_rx.recv().unwrap(),Job::PlaylistAdd(id,_,song) if id==dialog_id && song=="local-song")
+            matches!(job_rx.recv().unwrap(),Job::PlaylistAdd(id,_,song) if id==dialog_id && song==["local-song"])
         );
         assert_eq!(app.queue[0].id, "local-song");
         assert!(!app.queue[0].is_external);
@@ -2279,7 +2510,7 @@ mod tests {
         let Job::PlaylistAdd(request, target, song) = job_rx.try_recv().unwrap() else {
             panic!("Expected playlist append")
         };
-        assert_eq!(song, "track-0");
+        assert_eq!(song, ["track-0"]);
         assert!(matches!(&target,PlaylistTarget::Existing {id,..} if id=="list-1"));
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(job_rx.try_recv().is_err());
@@ -2337,7 +2568,7 @@ mod tests {
             panic!("Expected create with song")
         };
         assert!(matches!(&target,PlaylistTarget::New {name} if name=="Café j/k"));
-        assert_eq!(song, "track-0");
+        assert_eq!(song, ["track-0"]);
         reply_tx
             .send(Reply::PlaylistAdded(id, target, Ok(())))
             .unwrap();
@@ -2501,7 +2732,7 @@ mod tests {
         key(&mut restored, 'a');
         assert!(matches!(jobs.try_recv().unwrap(), Job::PlaylistChoices(_)));
         assert_eq!(
-            restored.playlist_dialog.as_ref().unwrap().song.id,
+            restored.playlist_dialog.as_ref().unwrap().songs[0].id,
             "track-0"
         );
         std::fs::remove_dir_all(directory).unwrap();
